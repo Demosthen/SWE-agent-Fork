@@ -339,7 +339,10 @@ class XMLFunctionCallingParser(AbstractParseFunction, BaseModel):
             # Check that value is format as [x, y]
             v = params_dict["view_range"]
             if isinstance(v, str):
-                if not re.match(r"\[\d+,\s*\d+\]", v):
+                # The end may be -1 ("to the end of the file"): the tool's own
+                # documentation offers it and str_replace_editor implements it,
+                # but this check rejected it as a format error.
+                if not re.match(r"\[\d+,\s*-?\d+\]", v):
                     msg = f"view_range must be in the format [<start>, <end>], got {v}."
                     raise FormatError(msg)
                 params_dict["view_range"] = json.loads(v)

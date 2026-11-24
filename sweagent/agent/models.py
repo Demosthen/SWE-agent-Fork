@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import random
+import re
 import shlex
 import socket
 import threading
@@ -38,6 +39,7 @@ from sweagent.exceptions import (
     ModelConfigurationError,
     TotalCostLimitExceededError,
 )
+from sweagent.tools.parsing import FN_REGEX_PATTERN
 from sweagent.tools.tools import ToolConfig
 from sweagent.types import History, HistoryItem
 from sweagent.utils.log import get_logger
@@ -139,6 +141,35 @@ def think_close_injection(partial: str) -> str:
 def needs_think_close(text: str) -> bool:
     """True when the output opened <think> and never closed it."""
     return "<think>" in text and "</think>" not in text
+
+
+# ⚠️ AN OPEN <think> THAT ALREADY HOLDS A COMPLETE CALL IS NOT CONTINUED.
+#
+# The XML parser takes the FIRST <function=…>…</function> in the message and
+# does not look at <think> at all, so such a turn already has its action. Forcing
+# it anyway appended "</think>" and asked for more: in the scopedv4cl50 training
+# run (2026-11-21) 283 of 391 forced main-agent turns at step 20 were of this
+# kind, the executed action was the call inside the think every time, and the
+# continuation was a repeat of that call (274 of 283) or an invented
+# "Observation:" followed by a different call that never ran. That text was then
+# trained on as part of the turn.
+#
+# Leaving the turn alone restores what happened before forcing existed: the call
+# runs, the turn is exactly what the model sampled, nothing is injected.
+# `open_think_call` on the output marks it, because these turns no longer show up
+# as `forced_think_close` — the count of forced turns drops with this change and
+# is not comparable across it. SUBAGENT_THINK_FORCE_WITH_CALL=1 restores the old
+# behaviour (to reproduce a run from before 2026-11-23).
+_COMPLETE_CALL = re.compile(FN_REGEX_PATTERN, re.DOTALL)
+
+
+def _think_force_with_call() -> bool:
+    return os.environ.get("SUBAGENT_THINK_FORCE_WITH_CALL", "0") == "1"
+
+
+def open_think_holds_call(text: str) -> bool:
+    """True when the output never closed <think> but holds a complete call."""
+    return needs_think_close(text) and _COMPLETE_CALL.search(text) is not None
 
 
 def _token_ids_path_for_pid() -> str:
@@ -1135,8 +1166,11 @@ class LiteLLMModel(AbstractModel):
         _first = (choices[0].message.content or "") if _force_close else ""
         _first_finish = getattr(choices[0], "finish_reason", None) if _force_close else None
         _reserved = _force_close and completion_kwargs.get("max_tokens") != _turn_budget
-        _case_a = _force_close and needs_think_close(_first)
-        _case_b = (not _case_a) and _reserved and _first_finish == "length"
+        # An open think that already holds a complete call has its action: it is
+        # neither closed (A) nor extended (B). See open_think_holds_call.
+        _open_call = _force_close and open_think_holds_call(_first) and not _think_force_with_call()
+        _case_a = _force_close and needs_think_close(_first) and not _open_call
+        _case_b = (not _case_a) and (not _open_call) and _reserved and _first_finish == "length"
         if _case_a or _case_b:
             _inject = think_close_injection(_first) if _case_a else ""
             _used = getattr(getattr(response, "usage", None), "completion_tokens", None)
@@ -1221,6 +1255,8 @@ class LiteLLMModel(AbstractModel):
                 output_dict["thinking_blocks"] = response.choices[i].message.thinking_blocks  # type: ignore
             if i == 0 and _forced_meta is not None:
                 output_dict["forced_think_close"] = _forced_meta
+            if i == 0 and _open_call:
+                output_dict["open_think_call"] = True
             outputs.append(output_dict)
         self._update_stats(input_tokens=input_tokens, output_tokens=output_tokens, cost=cost)
         return outputs

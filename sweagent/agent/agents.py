@@ -733,6 +733,10 @@ class DefaultAgent(AbstractAgent):
         # trainer reads it back from the .traj history.
         if step.extra_info.get("forced_think_close"):
             self.history[-1]["forced_think_close"] = step.extra_info["forced_think_close"]  # type: ignore[typeddict-unknown-key]
+        # Same mechanism for a turn sampled after a requery — see
+        # forward_with_handling. Not sent to the model; read by the trainer.
+        if step.extra_info.get("after_requery"):
+            self.history[-1]["after_requery"] = step.extra_info["after_requery"]  # type: ignore[typeddict-unknown-key]
 
         elided_chars = 0
         if step.observation.strip() == "":
@@ -1056,6 +1060,10 @@ class DefaultAgent(AbstractAgent):
             # trainer reads to zero the loss on the injected (unsampled) tokens.
             if output.get("forced_think_close"):
                 step.extra_info["forced_think_close"] = output["forced_think_close"]
+            # An unclosed <think> that already held a complete call was left
+            # alone instead of being forced (models.open_think_holds_call).
+            if output.get("open_think_call"):
+                step.extra_info["open_think_call"] = True
             # todo: Can't I override the parser in __init__?
             step.thought, step.action = self.tools.parse_actions(output)
             step.thinking_blocks = output.get("thinking_blocks", [])
@@ -1111,17 +1119,38 @@ class DefaultAgent(AbstractAgent):
                     exception_message = exception.args[0]
                 except (IndexError, AttributeError):
                     pass
-            return self.get_model_requery_history(
+            requery = self.get_model_requery_history(
                 error_template=template,
                 **step.to_template_format_dict(),
                 **getattr(exception, "extra_info", {}),
                 exception_message=exception_message,
             )
+            retry_context[:] = requery[-2:]
+            return requery
 
+        # ⚠️ A TURN SAMPLED AFTER A REQUERY SAW TWO MESSAGES THE HISTORY NEVER
+        # KEEPS: the rejected output and the error that answered it. They go to
+        # the trajectory only, so a training row built from the history shows
+        # that turn as if it had been sampled from the history alone. Measured on
+        # the scopedv4cl50 run: 9-19% of the sub-agent turns that entered the
+        # history at steps 2/10/20 (about 1% of the main agent's).
+        #
+        # The accepted turn is marked `after_requery`, with those two messages,
+        # and add_step_to_history copies the mark onto the history entry. What the
+        # model is sent does not change. Only the LAST requery is recorded: each
+        # requery is built from self.messages, so earlier rejected outputs were
+        # not in the context of the turn that was finally accepted either.
+        retry_context: list[dict[str, str]] = []
         n_format_fails = 0
         while n_format_fails < self.max_requeries:
             try:
-                return self.forward(history)
+                accepted = self.forward(history)
+                if retry_context:
+                    accepted.extra_info["after_requery"] = {
+                        "n_requeries": n_format_fails,
+                        "context": [{"role": m["role"], "content": m["content"]} for m in retry_context],
+                    }
+                return accepted
 
             # Errors that are raised
 
