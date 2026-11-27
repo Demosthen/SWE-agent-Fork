@@ -1060,8 +1060,9 @@ class DefaultAgent(AbstractAgent):
             # trainer reads to zero the loss on the injected (unsampled) tokens.
             if output.get("forced_think_close"):
                 step.extra_info["forced_think_close"] = output["forced_think_close"]
-            # An unclosed <think> that already held a complete call was left
-            # alone instead of being forced (models.open_think_holds_call).
+            # SUBAGENT_THINK_FORCE_WITH_CALL=0 only: an unclosed <think> that
+            # already held a complete call was left alone instead of being
+            # forced (models.open_think_holds_call).
             if output.get("open_think_call"):
                 step.extra_info["open_think_call"] = True
             # todo: Can't I override the parser in __init__?

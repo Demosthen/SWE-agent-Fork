@@ -143,28 +143,34 @@ def needs_think_close(text: str) -> bool:
     return "<think>" in text and "</think>" not in text
 
 
-# ⚠️ AN OPEN <think> THAT ALREADY HOLDS A COMPLETE CALL IS NOT CONTINUED.
+# ⚠️ AN OPEN <think> THAT ALREADY HOLDS A COMPLETE CALL IS STILL FORCED BY
+# DEFAULT. SUBAGENT_THINK_FORCE_WITH_CALL=0 LEAVES IT ALONE — READ THIS FIRST.
 #
 # The XML parser takes the FIRST <function=…>…</function> in the message and
 # does not look at <think> at all, so such a turn already has its action. Forcing
-# it anyway appended "</think>" and asked for more: in the scopedv4cl50 training
+# it anyway appends "</think>" and asks for more: in the scopedv4cl50 training
 # run (2026-11-21) 283 of 391 forced main-agent turns at step 20 were of this
 # kind, the executed action was the call inside the think every time, and the
 # continuation was a repeat of that call (274 of 283) or an invented
-# "Observation:" followed by a different call that never ran. That text was then
+# "Observation:" followed by a different call that never ran. That text is then
 # trained on as part of the turn.
 #
-# Leaving the turn alone restores what happened before forcing existed: the call
-# runs, the turn is exactly what the model sampled, nothing is injected.
-# `open_think_call` on the output marks it, because these turns no longer show up
-# as `forced_think_close` — the count of forced turns drops with this change and
-# is not comparable across it. SUBAGENT_THINK_FORCE_WITH_CALL=1 restores the old
-# behaviour (to reproduce a run from before 2026-11-23).
+# Leaving the turn alone (=0) fixes that: the call runs, the turn is exactly what
+# the model sampled, nothing is injected, and `open_think_call` on the output
+# marks it. It was the default for four days and was switched back after its
+# first real run (2026-11-27, two steps, same weights and tasks as the old run's
+# step 1): the model then sees its own turn UNCLOSED in the next prompt and
+# copies it. The next turn was unclosed too 55% of the time against 12.5% under
+# forcing, and such turns went from 2.9% to 4.1% of main-agent turns after one
+# update, against 0.4% at the same point of the forced run. Unclosed thinks are
+# how this project's runs collapse, so the self-reinforcing rule is opt-in until
+# a long run shows it is harmless. With =0, forced_think_close counts drop and
+# are not comparable with a forced run; watch open_think_call instead.
 _COMPLETE_CALL = re.compile(FN_REGEX_PATTERN, re.DOTALL)
 
 
 def _think_force_with_call() -> bool:
-    return os.environ.get("SUBAGENT_THINK_FORCE_WITH_CALL", "0") == "1"
+    return os.environ.get("SUBAGENT_THINK_FORCE_WITH_CALL", "1") != "0"
 
 
 def open_think_holds_call(text: str) -> bool:
@@ -1166,8 +1172,10 @@ class LiteLLMModel(AbstractModel):
         _first = (choices[0].message.content or "") if _force_close else ""
         _first_finish = getattr(choices[0], "finish_reason", None) if _force_close else None
         _reserved = _force_close and completion_kwargs.get("max_tokens") != _turn_budget
-        # An open think that already holds a complete call has its action: it is
-        # neither closed (A) nor extended (B). See open_think_holds_call.
+        # With SUBAGENT_THINK_FORCE_WITH_CALL=0, an open think that already holds
+        # a complete call is neither closed (A) nor extended (B): it has its
+        # action. By default it is forced like any other open think. See
+        # open_think_holds_call.
         _open_call = _force_close and open_think_holds_call(_first) and not _think_force_with_call()
         _case_a = _force_close and needs_think_close(_first) and not _open_call
         _case_b = (not _case_a) and (not _open_call) and _reserved and _first_finish == "length"
